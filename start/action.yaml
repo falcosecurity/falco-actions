@@ -78,20 +78,21 @@ runs:
         FULL_IMAGE="${IMAGE}:${FALCO_VERSION}"
       fi
 
-      docker run -d --name sysdig --privileged \
-        -v /var/run/docker.sock:/host/var/run/docker.sock \
-        -v /dev:/host/dev -v /proc:/host/proc:ro \
-        -v /boot:/host/boot:ro \
-        -v /lib/modules:/host/lib/modules:ro \
-        -v /usr:/host/usr:ro \
+      docker run --rm -d \
+        --name falco \
+        --privileged \
         -v /tmp:/tmp \
-        --entrypoint sysdig \
-        --net=host "$FULL_IMAGE" \
-        --modern-bpf \
-        --log-level trace \
-        -w /tmp/capture.scap \
-        --snaplen=256 \
-        "not evt.type in (switch) $IGNORE_SYSCALLS_FILTER"
+        -v /var/run/docker.sock:/host/var/run/docker.sock \
+        -v /proc:/host/proc:ro \
+        -v /etc:/host/etc:ro \
+        $MOUNT_CUSTOM_RULE \
+        $MOUNT_CICD_DEFAULT_RULES \
+        "$FULL_IMAGE" falco \
+        -o "json_output=true" \
+        -o "file_output.enabled=true" \
+        -o "file_output.keep_alive=false" \
+        -o "file_output.filename=/tmp/falco_events.json" \
+        -o "engine.kind=modern_ebpf"
 
       # Wait for the Falco container to be fully started
       for i in {1..30}; do
@@ -165,7 +166,7 @@ runs:
         -v /tmp:/tmp \
         --entrypoint sysdig \
         --net=host "$FULL_IMAGE" \
-        --modern-bpf -w /tmp/capture.scap --snaplen=256 \
+        --modern-bpf --log-level trace -w /tmp/capture.scap --snaplen=256 \
         "not evt.type in (switch) $IGNORE_SYSCALLS_FILTER"
         echo "Sysdig started"
 
