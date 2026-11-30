@@ -93,10 +93,11 @@ runs:
   
   - name: Upload Capture for Analyze mode
     if: ${{ inputs.mode == 'analyze' }}
-    uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
     with:
       name: capture
       path: /tmp/capture.scap
+      if-no-files-found: error
 
   - name: Extract executables' hash
     if: ${{ inputs.mode == 'analyze' }}
