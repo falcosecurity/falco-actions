@@ -152,7 +152,7 @@ runs:
         fi
 
       echo "Creating Sysdig container"
-      docker run --rm -d --name sysdig --privileged \
+      docker run -d --name sysdig --privileged \
         -v /var/run/docker.sock:/host/var/run/docker.sock \
         -v /dev:/host/dev -v /proc:/host/proc:ro \
         -v /boot:/host/boot:ro \
@@ -175,6 +175,27 @@ runs:
 
       if ! docker ps --filter "name=sysdig" --filter "status=running" | grep -q sysdig; then
         echo "Sysdig container failed to start"
+
+        echo "::group::Sysdig Diagnostics"
+
+        echo "=== Host Kernel ==="
+        uname -a
+
+        echo "=== Container Status ==="
+        docker ps -a
+
+        echo "=== Container State ==="
+        docker inspect sysdig --format '{{json .State}}' || true
+
+        echo "=== Container Logs ==="
+        docker logs sysdig || true
+
+        echo "=== Kernel Logs ==="
+        sudo dmesg | tail -100 || true
+
+        echo "::endgroup::"
+
+        docker rm -f sysdig || true
         exit 1
       fi
 
