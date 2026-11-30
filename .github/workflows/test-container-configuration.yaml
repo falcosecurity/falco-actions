@@ -1,0 +1,77 @@
+name: Test Container Configuration
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: bash test/test-resolve-image.sh
+      - run: bash -n common/run_sysdig.sh && bash -n common/resolve_image.sh
+  capture:
+    runs-on: ubuntu-latest
+    outputs:
+      image-ref: ${{ steps.sensor.outputs.sysdig-image-ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./start
+        id: sensor
+        with:
+          mode: analyze
+          sysdig-image: ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf
+          sysdig-version: latest
+          sysdig-log-level: warning
+      - run: |
+          echo 'capture test'
+          sleep 5
+      - uses: ./stop
+        if: ${{ always() && steps.sensor.outcome == 'success' }}
+        with:
+          mode: analyze
+          sysdig-log-level: info
+  analyze:
+    needs: capture
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./analyze
+        with:
+          sysdig-image-ref: ${{ needs.capture.outputs.image-ref }}
+          sysdig-log-level: warning
+          falco-image: falcosecurity/falco-no-driver
+          falco-version: latest
+          falco-log-level: info
+          falco-priority: debug
+          extract-hashes: true
+          extract-chisels: true
+          extract-written-files: true
+      - run: test -s /tmp/report_output.md
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./start
+        id: sensor
+        with:
+          mode: live
+          falco-image: falcosecurity/falco-no-driver
+          falco-log-level: info
+          falco-priority: debug
+      - run: sleep 5
+      - uses: ./stop
+        if: ${{ always() && steps.sensor.outcome == 'success' }}
+        with:
+          mode: live

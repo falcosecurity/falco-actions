@@ -2,6 +2,30 @@ name: 'Falco Action Analyze'
 description: 'Analyze Workflows with Falco'
 author: 'The Falco Authors'
 inputs:
+  falco-image:
+    description: 'Falco OCI repository (without tag or digest)'
+    default: 'falcosecurity/falco-no-driver'
+  falco-log-level:
+    description: 'Falco internal diagnostic log level'
+    default: 'info'
+  falco-priority:
+    description: 'Minimum Falco rule priority'
+    default: 'debug'
+  sysdig-image:
+    description: 'Sysdig OCI repository (without tag or digest)'
+    default: 'ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf'
+  sysdig-log-level:
+    description: 'Sysdig internal diagnostic log level'
+    default: 'warning'
+  sysdig-version:
+    description: 'Sysdig tag or SHA256 digest'
+    default: 'latest'
+  sysdig-image-ref:
+    description: 'Optional immutable image reference emitted by start; overrides image/version'
+    default: ''
+  cicd-rules:
+    description: 'Load bundled CI/CD rules during replay'
+    default: 'true'
   custom-rule-file:
     description: 'Custom rule file'
     type: string
@@ -82,12 +106,44 @@ runs:
       name: hashes
       path: /tmp
   
+  - name: Resolve Sysdig replay image
+    id: replay_image
+    shell: bash
+    env:
+      SYSDIG_IMAGE: ${{ inputs.sysdig-image }}
+      SYSDIG_VERSION: ${{ inputs.sysdig-version }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      REQUESTED_REF: ${{ inputs.sysdig-image-ref }}
+      ACTION_PATH: ${{ github.action_path }}
+    run: |
+      source "$ACTION_PATH/../common/resolve_image.sh"
+      validate_sysdig_log_level "$SYSDIG_LOG_LEVEL"
+      if [[ -n "$REQUESTED_REF" ]]; then
+        [[ "$REQUESTED_REF" == *@sha256:* ]] || { echo '::error::Expected digest-pinned sysdig-image-ref'; exit 1; }
+        ref=$(resolve_image "${REQUESTED_REF%@*}" "${REQUESTED_REF##*@}")
+      else
+        ref=$(resolve_image "$SYSDIG_IMAGE" "$SYSDIG_VERSION")
+      fi
+      ref=$(pin_image "$ref")
+      printf 'image-ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+      if [[ -f /tmp/capture-metadata.json ]]; then
+        recorded=$(jq -r '.sysdig_image_ref // empty' /tmp/capture-metadata.json)
+        if [[ "$recorded" != "$ref" ]]; then
+          echo '::warning::Replay image differs from recorded capture image; verify compatibility or pass sysdig-image-ref from start'
+        fi
+      fi
   - name: Start Falco in capture mode
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
       CUSTOM_RULE_FILE: ${{ inputs.custom-rule-file }}
       FALCO_VERSION: ${{ inputs.falco-version }}
+      FALCO_IMAGE: ${{ inputs.falco-image }}
+      FALCO_LOG_LEVEL: ${{ inputs.falco-log-level }}
+      FALCO_PRIORITY: ${{ inputs.falco-priority }}
+      ACTION_PATH: ${{ github.action_path }}
+      FILTERS_CONFIG: ${{ inputs.filters-config }}
+      DEFAULT_CI_CD_RULES: ${{ inputs.cicd-rules }}
     id: start_falco
     run: |
       if [ "$VERBOSE" = "true" ]; then
@@ -95,47 +151,49 @@ runs:
         stat /tmp/capture.scap
       fi
 
-      echo "{name}={value}" >> $GITHUB_OUTPUT
-      if [ "${{ inputs.filters-config }}" != "src/filters.config" ]; then
-        echo "Using custom config"
-        echo "config_file=${{ inputs.filters-config }}" >> $GITHUB_OUTPUT
-      else
-        echo "Using default config"
-        echo "config_file=${{github.action_path}}/${{inputs.filters-config}}" >> $GITHUB_OUTPUT
+      source "$ACTION_PATH/../common/resolve_image.sh"
+      validate_falco_level "$FALCO_LOG_LEVEL"
+      validate_falco_level "$FALCO_PRIORITY"
+      if [[ "$FILTERS_CONFIG" == src/filters.config ]]; then
+        FILTERS_CONFIG="$ACTION_PATH/$FILTERS_CONFIG"
       fi
-
-      MOUNT_CUSTOM_RULE=""
-      if [[ -f "$CUSTOM_RULE_FILE" ]]; then
-        if [ "$VERBOSE" = "true" ]; then
-          echo "Loading custom rules from $CUSTOM_RULE_FILE"
-        fi
-        MOUNT_CUSTOM_RULE="-v $CUSTOM_RULE_FILE:/etc/falco/rules.d/custom_rules.yaml"
+      [[ -f "$FILTERS_CONFIG" && "$FILTERS_CONFIG" != *$'\n'* ]] || { echo '::error::Filters config not found or invalid'; exit 1; }
+      printf 'config_file=%s\n' "$FILTERS_CONFIG" >> "$GITHUB_OUTPUT"
+      mounts=()
+      if [[ -n "$CUSTOM_RULE_FILE" ]]; then
+        [[ -f "$CUSTOM_RULE_FILE" ]] || { echo '::error::Custom Falco rule file not found'; exit 1; }
+        mounts+=(-v "$(realpath "$CUSTOM_RULE_FILE"):/etc/falco/rules.d/custom_rules.yaml:ro")
       fi
-
-      IMAGE="falcosecurity/falco-no-driver"
-      # If the version string starts with "sha256:", use @digest syntax
-      if [[ "$FALCO_VERSION" =~ ^sha256: ]]; then
-        FULL_IMAGE="${IMAGE}@${FALCO_VERSION}"
-      else
-        FULL_IMAGE="${IMAGE}:${FALCO_VERSION}"
+      if [[ "$DEFAULT_CI_CD_RULES" == true ]]; then
+        mounts+=(-v "$ACTION_PATH/../rules/falco_cicd_rules.yaml:/etc/falco/rules.d/cicd_rules.yaml:ro")
       fi
+      FULL_IMAGE=$(resolve_image "$FALCO_IMAGE" "$FALCO_VERSION")
+      FULL_IMAGE=$(pin_image "$FULL_IMAGE")
+      sudo rm -f /tmp/falco_events.json /tmp/report_output.md
 
       docker run --rm --name falco \
         -v /tmp:/tmp \
-        $MOUNT_CUSTOM_RULE \
-        "$FULL_IMAGE" falco -o "json_output=true" -o "file_output.enabled=true" -o "file_output.keep_alive=false" -o "file_output.filename=/tmp/falco_events.json" -o "engine.kind=replay" -o "engine.replay.capture_file=/tmp/capture.scap" 
+        "${mounts[@]}" \
+        --entrypoint falco "$FULL_IMAGE" \
+        -o "log_level=$FALCO_LOG_LEVEL" -o "priority=$FALCO_PRIORITY" \
+        -o "json_output=true" -o "file_output.enabled=true" -o "file_output.keep_alive=false" \
+        -o "file_output.filename=/tmp/falco_events.json" -o "engine.kind=replay" \
+        -o "engine.replay.capture_file=/tmp/capture.scap"
 
   - name: Extract outbound connections
     if: ${{ inputs.extract-connections == 'true' }}
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
       fi
       OUTBOUND_FILTER="(((evt.type = connect and evt.dir=<) or (evt.type in (sendto,sendmsg,sendmmsg) and evt.dir=< and fd.l4proto != tcp and fd.connected=false and fd.name_changed=true)) and (fd.typechar = 4 or fd.typechar = 6) and (fd.ip != \"0.0.0.0\" and fd.net != \"127.0.0.0/8\" and not fd.snet in (\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\")))" 
-      CUSTOM_FILTERS=$(jq -r '.outbound_connections // [] | .[] | "and not (\(.condition) )"' "${{ steps.start_falco.outputs.config_file }}" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+      CUSTOM_FILTERS=$(jq -r '.outbound_connections // [] | .[] | "and not (\(.condition) )"' "$FILTERS_CONFIG" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
       if [ "${{ inputs.verbose }}" = "true" ]; then
         echo "Custom filters: $CUSTOM_FILTERS"
       fi
@@ -147,12 +205,15 @@ runs:
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
       fi
       FILE_WRITTEN_FILTER="evt.type in (open,openat,openat2) and evt.is_open_write=true and fd.typechar=\"f\" and fd.num>=0"
-      CUSTOM_FILTERS=$(jq -r '.written_files // [] | .[] | "and not (\(.condition) )"' "${{ steps.start_falco.outputs.config_file }}" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+      CUSTOM_FILTERS=$(jq -r '.written_files // [] | .[] | "and not (\(.condition) )"' "$FILTERS_CONFIG" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
       if [ "${{ inputs.verbose }}" = "true" ]; then
         echo "Custom filters: $CUSTOM_FILTERS"
       fi
@@ -164,12 +225,15 @@ runs:
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
       fi
       PROC_FILTER="evt.type in (execve, execveat) and evt.dir=< and evt.arg.res=0"
-      CUSTOM_FILTERS=$(jq -r '.processes // [] | .[] | "and not (\(.condition) )"' "${{ steps.start_falco.outputs.config_file }}" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+      CUSTOM_FILTERS=$(jq -r '.processes // [] | .[] | "and not (\(.condition) )"' "$FILTERS_CONFIG" | sed "s/'/\"/g" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
       if [ "${{ inputs.verbose }}" = "true" ]; then
         echo "Custom filters: $CUSTOM_FILTERS"
       fi
@@ -181,6 +245,9 @@ runs:
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
@@ -194,6 +261,9 @@ runs:
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
@@ -213,33 +283,16 @@ runs:
         echo "{ \"domain\": \"$line\" }"
       done < /tmp/dns_extract.txt > /tmp/dns_extract_json.txt
   
-  - name: Extract executables' hash
-    if: ${{ inputs.extract-hashes == 'true' }}
-    shell: bash
-    env:
-      VERBOSE: ${{ inputs.verbose }}
-    run: |    
-      if [ "$VERBOSE" = "true" ]; then
-        set -x
-      fi  
-      cat /tmp/proc.txt| jq '."proc.exepath"' | tr -d "\"" | while read -r file; do
-        if [ -f "$file" ]; then
-            line=$(sha256sum "$file")
-            sha=$(echo "$line" | awk '{print $1}')
-            file=$(echo "$line" | awk '{print $2}')
-            echo "{ \"sha256\": \"$sha\", \"filename\": \"$file\" }"
-        else
-            echo "Warning: File $file does not exist anymore when extracting its SHA256 hash" >&2
-        fi 
-      done > /tmp/hashes.txt
-
-      sort -u -o /tmp/hashes.txt /tmp/hashes.txt
-  
+  # Executable hashes are generated on the capture runner by stop.
+  # Do not overwrite the downloaded hashes with files from this runner.
   - name: Extract docker container images
     if: ${{ inputs.extract-containers == 'true' }}
     shell: bash
     env:
       VERBOSE: ${{ inputs.verbose }}
+      SYSDIG_IMAGE_REF: ${{ steps.replay_image.outputs.image-ref }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      FILTERS_CONFIG: ${{ steps.start_falco.outputs.config_file }}
     run: |
       if [ "$VERBOSE" = "true" ]; then
         set -x
@@ -262,11 +315,9 @@ runs:
       GITHUB_TOKEN: ${{ github.token }}
       VERBOSE: ${{ inputs.verbose }}
     run: |
-      if [ "$VERBOSE" = "true" ]; then
-        set -x
-      fi
+      # Do not trace requests containing credentials.
       echo "Retrieving details for run_id=$RUN_ID"
-      curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+      curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" \
         -H "Accept: application/vnd.github.v3+json" \
         https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/jobs > jobs.json
       
@@ -285,10 +336,11 @@ runs:
       RUN_ID: ${{ github.run_id }}
       REPO: ${{ github.repository }}
       VERBOSE: ${{ inputs.verbose }}
+      GITHUB_TOKEN: ${{ github.token }}
+      OPENAI_MODEL: ${{ inputs.openai-model }}
+      OPENAI_USER_PROMPT: ${{ inputs.openai-user-prompt }}
     run: |
-      if [ "$VERBOSE" = "true" ]; then
-        set -x
-      fi
+      # This step may use external API credentials; never enable shell tracing.
       python3 -m pip install -r ${{github.action_path}}/../common/requirements.txt
       echo "# Report Details" >> /tmp/report_output.md
       # Falco events
@@ -372,10 +424,10 @@ runs:
         echo "Installing python dependencies"
         python3 -m pip install -r ${{github.action_path}}/src/integrations/openai/requirements.txt
         echo "Calling OpenAI APIs for summary"
-        if ${{inputs.openai-user-prompt == ''}}; then
-          python3 ${{github.action_path}}/src/integrations/openai/create_summary.py /tmp/report_output.md --model "${{inputs.openai-model}}" >> /tmp/report_openai.md
+        if [[ -z "$OPENAI_USER_PROMPT" ]]; then
+          python3 "${{github.action_path}}/src/integrations/openai/create_summary.py" /tmp/report_output.md --model "$OPENAI_MODEL" >> /tmp/report_openai.md
         else
-          python3 ${{github.action_path}}/src/integrations/openai/create_summary.py /tmp/report_output.md --model "${{inputs.openai-model}}" --user_input "${{inputs.openai-user-prompt}}" >> /tmp/report_openai.md
+          python3 "${{github.action_path}}/src/integrations/openai/create_summary.py" /tmp/report_output.md --model "$OPENAI_MODEL" --user_input "$OPENAI_USER_PROMPT" >> /tmp/report_openai.md
         fi
         echo -e "\n" >> /tmp/report_openai.md
         cat /tmp/report_output.md >> /tmp/report_openai.md

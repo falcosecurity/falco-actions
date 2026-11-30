@@ -2,14 +2,25 @@ name: 'Falco Action Start'
 description: 'Run Falco in a GitHub action'
 author: 'The Falco Authors'
 inputs:
-  mode: 
+  mode:
     description: 'Start action with a mode. Can be live or analyze'
-    type: choice
-    options:
-      - live
-      - analyze
     required: false
     default: 'live'
+  falco-image:
+    description: 'Falco OCI repository (without tag or digest)'
+    default: 'falcosecurity/falco-no-driver'
+  falco-log-level:
+    description: 'Falco internal diagnostic log level'
+    default: 'info'
+  falco-priority:
+    description: 'Minimum Falco rule priority'
+    default: 'debug'
+  sysdig-image:
+    description: 'Sysdig OCI repository (without tag or digest)'
+    default: 'ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf'
+  sysdig-log-level:
+    description: 'Sysdig internal diagnostic log level'
+    default: 'warning'
   falco-version: 
     description: 'Falco version to use'
     type: string
@@ -37,17 +48,32 @@ inputs:
     default: true
   verbose:
     description: 'Enable verbose logs'
-    type: boolean
     required: false
-    default: false
+    default: 'false'
+outputs:
+  sysdig-image-ref:
+    description: 'Immutable image reference used for capture; pass to analyze'
+    value: ${{ steps.capture.outputs.image-ref }}
 runs:
   using: 'composite'
   steps:
+  - name: Validate mode
+    shell: bash
+    env:
+      MODE: ${{ inputs.mode }}
+      ACTION_PATH: ${{ github.action_path }}
+    run: |
+      source "$ACTION_PATH/../common/resolve_image.sh"
+      validate_mode "$MODE"
   - name: Start Falco
     if: ${{ inputs.mode == 'live' }}
     env:
       VERBOSE: ${{ inputs.verbose }}
       FALCO_VERSION: ${{ inputs.falco-version }}
+      FALCO_IMAGE: ${{ inputs.falco-image }}
+      FALCO_LOG_LEVEL: ${{ inputs.falco-log-level }}
+      FALCO_PRIORITY: ${{ inputs.falco-priority }}
+      ACTION_PATH: ${{ github.action_path }}
       CUSTOM_RULE_FILE: ${{ inputs.custom-rule-file }}
       DEFAULT_CI_CD_RULES: ${{ inputs.cicd-rules }}
     shell: bash
@@ -56,38 +82,31 @@ runs:
         set -x
       fi
 
-      if [[ -f "$CUSTOM_RULE_FILE" ]]; then
-        if [ "$VERBOSE" = "true" ]; then
-          echo "Loading custom rules from $CUSTOM_RULE_FILE"
-        fi
-        MOUNT_CUSTOM_RULE="-v $CUSTOM_RULE_FILE:/etc/falco/rules.d/custom_rules.yaml"
+      source "$ACTION_PATH/../common/resolve_image.sh"
+      validate_falco_level "$FALCO_LOG_LEVEL"
+      validate_falco_level "$FALCO_PRIORITY"
+      FULL_IMAGE=$(resolve_image "$FALCO_IMAGE" "$FALCO_VERSION")
+      FULL_IMAGE=$(pin_image "$FULL_IMAGE")
+      mounts=()
+      if [[ -n "$CUSTOM_RULE_FILE" ]]; then
+        [[ -f "$CUSTOM_RULE_FILE" ]] || { echo '::error::Custom Falco rule file not found'; exit 1; }
+        mounts+=(-v "$(realpath "$CUSTOM_RULE_FILE"):/etc/falco/rules.d/custom_rules.yaml:ro")
       fi
-
       if [[ "$DEFAULT_CI_CD_RULES" == "true" ]]; then
-        if [ "$VERBOSE" = "true" ]; then
-          echo "Loading default CICD rules"
-        fi
-        MOUNT_CICD_DEFAULT_RULES="-v ${{github.action_path}}/rules/falco_cicd_rules.yaml:/etc/falco/rules.d/cicd_rules.yaml"
+        mounts+=(-v "$ACTION_PATH/../rules/falco_cicd_rules.yaml:/etc/falco/rules.d/cicd_rules.yaml:ro")
       fi
-
-      IMAGE="falcosecurity/falco-no-driver"
-      # If the version string starts with "sha256:", use @digest syntax
-      if [[ "$FALCO_VERSION" =~ ^sha256: ]]; then
-        FULL_IMAGE="${IMAGE}@${FALCO_VERSION}"
-      else
-        FULL_IMAGE="${IMAGE}:${FALCO_VERSION}"
-      fi
-
-      docker run --rm -d \
+      sudo rm -f /tmp/falco_events.json /tmp/report_output.md
+      docker run -d \
         --name falco \
         --privileged \
         -v /tmp:/tmp \
         -v /var/run/docker.sock:/host/var/run/docker.sock \
         -v /proc:/host/proc:ro \
         -v /etc:/host/etc:ro \
-        $MOUNT_CUSTOM_RULE \
-        $MOUNT_CICD_DEFAULT_RULES \
-        "$FULL_IMAGE" falco \
+        "${mounts[@]}" \
+        --entrypoint falco "$FULL_IMAGE" \
+        -o "log_level=$FALCO_LOG_LEVEL" \
+        -o "priority=$FALCO_PRIORITY" \
         -o "json_output=true" \
         -o "file_output.enabled=true" \
         -o "file_output.keep_alive=false" \
@@ -110,11 +129,15 @@ runs:
       docker logs falco
   
   - name: Start Sysdig capture
+    id: capture
     if: ${{ inputs.mode == 'analyze' }}
     env:
       VERBOSE: ${{ inputs.verbose }}
       CONFIG_FILE: ${{ inputs.config-file }}
+      SYSDIG_IMAGE: ${{ inputs.sysdig-image }}
       SYSDIG_VERSION: ${{ inputs.sysdig-version }}
+      SYSDIG_LOG_LEVEL: ${{ inputs.sysdig-log-level }}
+      ACTION_PATH: ${{ github.action_path }}
     shell: bash
     run: |
       if [[ "$VERBOSE" == "true" ]]; then
@@ -148,15 +171,12 @@ runs:
         echo $IGNORE_SYSCALLS_FILTER
       fi
 
-        IMAGE="ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf"
-        # If the version string starts with "sha256:", use @digest syntax
-        if [[ "$SYSDIG_VERSION" =~ ^sha256: ]]; then
-          FULL_IMAGE="${IMAGE}@${SYSDIG_VERSION}"
-        else
-          FULL_IMAGE="${IMAGE}:${SYSDIG_VERSION}"
-        fi
-
-      echo "Creating Sysdig container"
+      source "$ACTION_PATH/../common/resolve_image.sh"
+      validate_sysdig_log_level "$SYSDIG_LOG_LEVEL"
+      FULL_IMAGE=$(resolve_image "$SYSDIG_IMAGE" "$SYSDIG_VERSION")
+      FULL_IMAGE=$(pin_image "$FULL_IMAGE")
+      sudo rm -f /tmp/capture.scap /tmp/capture-metadata.json /tmp/proc.txt /tmp/hashes.txt
+      echo "Creating Sysdig container: $FULL_IMAGE"
       docker run -d --name sysdig --privileged \
         -v /var/run/docker.sock:/host/var/run/docker.sock \
         -v /dev:/host/dev -v /proc:/host/proc:ro \
@@ -166,7 +186,7 @@ runs:
         -v /tmp:/tmp \
         --entrypoint sysdig \
         --net=host "$FULL_IMAGE" \
-        --modern-bpf --log-level trace -w /tmp/capture.scap --snaplen=256 \
+        --modern-bpf --log-level "$SYSDIG_LOG_LEVEL" -w /tmp/capture.scap --snaplen=256 \
         "not evt.type in (switch) $IGNORE_SYSCALLS_FILTER"
         echo "Sysdig started"
 
@@ -218,6 +238,11 @@ runs:
         exit 1
       fi
 
+      printf 'image-ref=%s\n' "$FULL_IMAGE" >> "$GITHUB_OUTPUT"
+      jq -n --arg image "$FULL_IMAGE" --arg level "$SYSDIG_LOG_LEVEL" \
+        --arg kernel "$(uname -r)" \
+        '{schema_version:1,sysdig_image_ref:$image,sysdig_log_level:$level,kernel_version:$kernel,capture_engine:"modern_bpf",snaplen:256}' \
+        > /tmp/capture-metadata.json
       if [[ "$VERBOSE" == "true" ]]; then
         docker ps -a
         docker logs sysdig

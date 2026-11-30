@@ -1,4 +1,10 @@
 #!/bin/bash
+set -euo pipefail
+
+source "$(dirname "${BASH_SOURCE[0]}")/resolve_image.sh"
+: "${SYSDIG_IMAGE_REF:?Resolved Sysdig image reference required}"
+SYSDIG_LOG_LEVEL=${SYSDIG_LOG_LEVEL:-warning}
+validate_sysdig_log_level "$SYSDIG_LOG_LEVEL"
 
 #
 # This script runs sysdig as a docker container.
@@ -56,10 +62,11 @@ if [ "$filter_or_chisel" == "filter" ]; then
       fi
 
       # Run sysdig container reading the scap file and applying the filter
-      docker run --rm \
-            -v /tmp:/tmp \
-            --entrypoint /bin/bash \
-            sysdig/sysdig:latest -c "sysdig -r \"$scap_file_name\" -j -p \"$output_fields\" \"$filter\" > $output_file" 
+      docker run --rm --network none \
+            -v /tmp:/tmp:ro \
+            --entrypoint sysdig \
+            "$SYSDIG_IMAGE_REF" --log-level "$SYSDIG_LOG_LEVEL" \
+            -r "$scap_file_name" -j -p "$output_fields" "$filter" > "$output_file"
 
       # Ensure the output file exists, is not empty and that anybody can read it
       # Do not fail if the filter does not produce any output, as it may be valid.
@@ -67,11 +74,10 @@ if [ "$filter_or_chisel" == "filter" ]; then
             echo "Warning: Output file is non-existent or empty. The filter may not have produced any output."
             exit 0
       fi
-      sudo chmod 666 "$output_file"
       sort -u -o "$output_file" "$output_file"
       echo "Output file saved at $output_file"
 
-      if [ "$VERBOSE" == "true" ]; then
+      if [ "${VERBOSE:-false}" == "true" ]; then
             echo "Output file content:"
             cat "$output_file"
       fi
@@ -97,10 +103,11 @@ elif [ "$filter_or_chisel" == "chisel" ]; then
       fi
 
       # Run sysdig container reading the scap file and running the chisels
-      docker run --rm \
-            -v /tmp:/tmp \
-            --entrypoint /bin/bash \
-            sysdig/sysdig:latest -c "sysdig -r \"$scap_file_name\" -c \"$chisel_file_name\" > $output_file" 
+      docker run --rm --network none \
+            -v /tmp:/tmp:ro \
+            --entrypoint sysdig \
+            "$SYSDIG_IMAGE_REF" --log-level "$SYSDIG_LOG_LEVEL" \
+            -r "$scap_file_name" -c "$chisel_file_name" > "$output_file"
       
       # Ensure the output file exists, is not empty and that anybody can read it
       # Do not exit with error if the file is empty, as some chisels may not produce any output,
@@ -109,5 +116,4 @@ elif [ "$filter_or_chisel" == "chisel" ]; then
             echo "Warning: Output file is non-existent or empty. The chisel may not have produced any output."
             exit 0
       fi
-      sudo chmod 666 "$output_file"
 fi

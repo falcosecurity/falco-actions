@@ -1,5 +1,85 @@
 # Falco Actions
 
+## Container configuration (downstream distribution)
+
+The start, stop and analyze actions support the internally built Sysdig image
+(`ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf`) by default. Override
+`sysdig-image` and `sysdig-version` to use another compatible distribution.
+`falco-image` defaults to `falcosecurity/falco-no-driver`; `falco-version`
+selects the tag or digest. Repository inputs must not contain a tag or digest.
+
+| Input | Start | Stop | Analyze | Default |
+| --- | --- | --- | --- | --- |
+| `sysdig-image` | yes | yes | yes | internal GHCR image (stop inherits capture) |
+| `sysdig-version` | yes | yes | yes | `latest` (stop inherits capture) |
+| `sysdig-log-level` | yes | yes | yes | `warning` |
+| `sysdig-image-ref` | output | no | input | empty; pass start output to pin replay |
+| `falco-image` | yes | no | yes | `falcosecurity/falco-no-driver` |
+| `falco-version` | yes | no | yes | `latest` |
+| `falco-log-level` | yes | no | yes | `info` |
+| `falco-priority` | yes | no | yes | `debug` |
+| `cicd-rules` | yes | no | yes | `true` |
+| `verbose` | yes | yes | yes | `false` |
+
+Use trusted images with compatible `sysdig` or `falco` executables in PATH.
+The capture image runs privileged; authenticate to private registries before
+calling the actions. Do not take image inputs from untrusted PR content.
+Sysdig replay runs unprivileged with no network and a read-only capture mount.
+Use immutable digests in production. A mutable tag is pulled and resolved
+at start; stop reuses that exact image. Pass the `sysdig-image-ref` output
+through a job output to analyze. If not passed, analyze resolves its own
+configured image and warns if capture metadata differs. Metadata is evidence,
+not executable configuration.
+
+```yaml
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      image-ref: ${{ steps.sensor.outputs.sysdig-image-ref }}
+    steps:
+      - uses: gccloudone-aurora-collab/falco-actions/start@<commit-sha>
+        id: sensor
+        with:
+          mode: analyze
+          sysdig-image: ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf
+          sysdig-version: latest # pin a digest in production
+          sysdig-log-level: warning
+      - run: echo 'Your workload here'
+      - uses: gccloudone-aurora-collab/falco-actions/stop@<commit-sha>
+        if: ${{ always() && steps.sensor.outcome == 'success' }}
+        with:
+          mode: analyze
+  analyze:
+    needs: capture
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: gccloudone-aurora-collab/falco-actions/analyze@<commit-sha>
+        with:
+          sysdig-image-ref: ${{ needs.capture.outputs.image-ref }}
+          falco-log-level: info
+          falco-priority: debug
+```
+
+If supplying custom rules or filters, check out the repository before using
+that action in each job. For failed workloads that still need analysis, use
+an explicit downstream `if: always()` policy with artifact availability checks.
+`verbose` controls action diagnostics, `sysdig-log-level` and `falco-log-level`
+control engine diagnostics, and `falco-priority` controls the minimum rule
+severity. Increasing diagnostic verbosity can disclose captured details.
+Capture artifacts may contain sensitive process and network data. Executable
+hashes are post-capture hashes of files present on the original runner, not
+proof of the bytes executed at capture time. Never recalculate these on the
+analysis runner. Lua chisels require an image with compatible installed chisels.
+The existing fixed artifact names and `/tmp` paths assume one sensor per runner
+and one capture per workflow; multi-capture isolation is not included here.
+
 [![Falco Ecosystem Repository](https://raw.githubusercontent.com/falcosecurity/evolution/refs/heads/main/repos/badges/falco-ecosystem-blue.svg)](https://github.com/falcosecurity/evolution/blob/main/REPOSITORIES.md#ecosystem-scope) [![Standbox](https://img.shields.io/badge/status-sandbox-orange?style=for-the-badge)](https://github.com/falcosecurity/evolution/blob/main/REPOSITORIES.md#sandbox)
 ![licence](https://img.shields.io/github/license/falcosecurity/falco-actions?style=for-the-badge)
 [![Last Release](https://img.shields.io/github/v/release/falcosecurity/falco-actions?style=for-the-badge)](https://github.com/falcosecurity/falco-actions/releases/latest)

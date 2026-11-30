@@ -14,7 +14,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Start Falco
-      uses: falcosecurity/falco-actions/start@54d299d4c40de1ad6bf680fefbbfed1bc5b8f057
+      uses: ./start
       with:
         mode: analyze
         verbose: true
@@ -37,7 +37,8 @@ jobs:
               sleep 1
 
     - name: Stop Falco
-      uses: falcosecurity/falco-actions/stop@54d299d4c40de1ad6bf680fefbbfed1bc5b8f057
+      if: always()
+      uses: ./stop
       with:
         mode: analyze
         verbose: true
@@ -49,8 +50,10 @@ jobs:
       contents: read
       actions: read
     steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Analyze
-      uses: falcosecurity/falco-actions/analyze@54d299d4c40de1ad6bf680fefbbfed1bc5b8f057
+      uses: ./analyze
       with:
         falco-version: '0.39.0'
         openai-user-prompt: "Pls add remediation steps"
