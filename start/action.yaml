@@ -148,7 +148,7 @@ runs:
         echo $IGNORE_SYSCALLS_FILTER
       fi
 
-        IMAGE="sysdig/sysdig"
+        IMAGE="ghcr.io/gccloudone-aurora-collab/sysdig-modern-bpf"
         # If the version string starts with "sha256:", use @digest syntax
         if [[ "$SYSDIG_VERSION" =~ ^sha256: ]]; then
           FULL_IMAGE="${IMAGE}@${SYSDIG_VERSION}"
