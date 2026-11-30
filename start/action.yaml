@@ -159,19 +159,33 @@ runs:
         -v /lib/modules:/host/lib/modules:ro \
         -v /usr:/host/usr:ro \
         -v /tmp:/tmp \
-        --net=host "$FULL_IMAGE" sysdig --modern-bpf -w /tmp/capture.scap --snaplen=256 "not evt.type in (switch) $IGNORE_SYSCALLS_FILTER"
-      echo "Sysdig started"
+        --entrypoint sysdig \
+        --net=host "$FULL_IMAGE" \
+        --modern-bpf -w /tmp/capture.scap --snaplen=256 \
+        "not evt.type in (switch) $IGNORE_SYSCALLS_FILTER"
+        echo "Sysdig started"
 
       # Ensure Sysdig container is running
-      sleep 10 # todo(loresuso): replace with a more robust check
-
-      # Wait for the Sysdig container to be fully started
       for i in {1..30}; do
-        if docker ps --filter "name=sysdig" --filter "status=running" | grep -q sysdig; then
+        if [[ "$(docker inspect -f '{{.State.Running}}' sysdig 2>/dev/null)" != "true" ]]; then
           break
         fi
+
+        if [[ -s /tmp/capture.scap ]]; then
+          echo "Sysdig capture is ready"
+          break
+        fi
+
         sleep 1
       done
+
+      if [[ "$(docker inspect -f '{{.State.Running}}' sysdig 2>/dev/null)" != "true" ]] \
+        || [[ ! -s /tmp/capture.scap ]]; then
+        echo "::error::Sysdig failed to initialize capture"
+        docker logs sysdig || true
+        docker inspect sysdig --format '{{json .State}}' || true
+        exit 1
+      fi
 
       if ! docker ps --filter "name=sysdig" --filter "status=running" | grep -q sysdig; then
         echo "Sysdig container failed to start"
